@@ -58,6 +58,28 @@ def _load_config_with_env():
 
 appdir.load_config = _load_config_with_env
 
+# --- 1b) config.json 必须在 import 其它模块之前就位 ----------------------------
+# session.py / firepoints.py 在模块级执行 CFG = load_config()，早于 main()，
+# 所以生成骨架文件这一步不能等到后面 ensure_config() 才做，否则 CI 里首轮必炸
+# FileNotFoundError: config.json。
+def _bootstrap_config():
+    path = os.path.join(appdir.app_dir(), "config.json")
+    if os.path.exists(path):
+        return path
+    example = os.path.join(HERE, "config.example.json")
+    if not os.path.exists(example):
+        raise SystemExit("缺少 config.json 且没有 config.example.json 可用")
+    with open(example, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    print("已由 config.example.json 生成 config.json（密钥由环境变量提供）", flush=True)
+    return path
+
+
+_bootstrap_config()
+
 import firepoints            # noqa: E402
 import push_notify           # noqa: E402
 import session as sess_mod   # noqa: E402

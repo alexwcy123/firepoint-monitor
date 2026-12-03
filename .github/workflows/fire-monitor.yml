@@ -10,6 +10,15 @@ on:
   schedule:
     - cron: '0 */6 * * *'
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'dry=只检测不推送 / push=检测并推送'
+        type: choice
+        options: [dry, push]
+        default: push
+      max_minutes:
+        description: '本次最长运行分钟数（0=只跑一轮就退出）'
+        default: '330'
 
 concurrency:
   group: fire-monitor
@@ -57,14 +66,25 @@ jobs:
               print('站点不可达或返回异常，终止本 job'); sys.exit(1)
           PY
 
-      - name: 实时监测（5 分钟一轮，跑 5.5 小时）
+      - name: 实时监测（自动登录 + 保活 + 判新 + 推送）
         env:
           FP_USERNAME: ${{ secrets.FP_USERNAME }}
           FP_PASSWORD: ${{ secrets.FP_PASSWORD }}
           FP_PUSHPLUS_TOKEN: ${{ secrets.FP_PUSHPLUS_TOKEN }}
           FP_SERVERCHAN_KEY: ${{ secrets.FP_SERVERCHAN_KEY }}
+          IN_MODE: ${{ inputs.mode || 'push' }}
+          IN_MINUTES: ${{ inputs.max_minutes || '330' }}
         run: |
-          python ci_run.py --push --loop --interval 300 --max-minutes 330
+          set -e
+          FLAG="--push"
+          if [ "$IN_MODE" = "dry" ]; then FLAG="--dry"; fi
+          if [ "$IN_MINUTES" = "0" ]; then
+            echo "单轮模式：$FLAG"
+            python ci_run.py $FLAG
+          else
+            echo "常驻模式：$FLAG 每 5 分钟一轮，最长 $IN_MINUTES 分钟"
+            python ci_run.py $FLAG --loop --interval 300 --max-minutes "$IN_MINUTES"
+          fi
 
       - name: 保存已推送状态
         if: always()

@@ -93,7 +93,11 @@ def login_http(user=None, pwd=None, attempts=10, timeout=20, log=print, state_fi
         if code_provider is None:
             raise AutoLoginError("验证码识别器不可用: %s" % e)
 
-    s = requests.Session()
+    # 用 PinnedSession：站点多后端无粘性，命中「不持有本会话」的节点会回 302
+    # 并 Set-Cookie 一个新 JSESSIONID；若不钉住，登录刚拿到的有效会话会被覆盖，
+    # 于是「登录成功却复核不过 / 存盘存的是废 cookie」。
+    from session import PinnedSession
+    s = PinnedSession()
     s.headers.update({"User-Agent": UA, "Referer": base + "/general/login.do"})
     last_err = "未开始"
     captcha_tries = 0
@@ -161,14 +165,20 @@ def login_http(user=None, pwd=None, attempts=10, timeout=20, log=print, state_fi
         if r.status_code in (301, 302, 303) and "login" in loc.lower():
             raise AutoLoginError("账号或密码被站点拒绝（跳转 %s）" % loc)
 
-        # 4) 复核会话
-        try:
-            v = s.get(base + "/general/index.do", timeout=timeout, allow_redirects=True)
-        except requests.RequestException as e:
-            last_err = "登录后复核失败: %s" % e
-            time.sleep(3)
-            continue
-        if v.status_code == 200 and "login.do" not in v.url:
+        # 4) 复核会话（后端无粘性，单次约一半概率落到不持有该会话的节点 → 必须多试）
+        ok = False
+        for _try in range(4):
+            try:
+                v = s.get(base + "/general/index.do", timeout=timeout, allow_redirects=True)
+            except requests.RequestException as e:
+                last_err = "登录后复核失败: %s" % e
+                time.sleep(1)
+                continue
+            if v.status_code == 200 and "login.do" not in v.url:
+                ok = True
+                break
+            time.sleep(0.3)
+        if ok:
             _save_state(s, state_file)
             log("  [自动登录] 成功（验证码尝试 %d 次 / 总请求 %d 次）" % (captcha_tries + 1, i))
             return {"ok": True, "attempts": i, "captcha_tries": captcha_tries + 1,

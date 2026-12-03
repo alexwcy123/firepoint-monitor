@@ -4,6 +4,7 @@
 """
 import json
 import os
+import time
 from datetime import datetime
 
 import requests
@@ -29,6 +30,9 @@ SATELLITE_CACHE = os.path.join(STATE_DIR, "satellite_map.json")
 # 多取不影响判新（判新按 inserttime/窗口，见 monitor._apply_arrivals）。
 ARRIVAL_SEARCH_TIME = 6
 ARRIVAL_TIMEOUT = 60
+# 站点后端无会话粘性：同一 cookie 连打 30 次，只有约 53% 落到持有该会话的节点，
+# 单次请求很容易拿回登录页。到达判新多试几次，任一次拿到 JSON 即成功。
+ARRIVAL_TRIES = 6
 
 # 核实状态数值 → 中文（与站点筛选按钮一致）
 VERIFY_STATUS_CN = {0: "未人工校核", 1: "已人工校核", 2: "疑似火点", 3: "高反射", 4: "热异常"}
@@ -312,24 +316,39 @@ def fetch_arrivals(s, region_names, county_ids=None, window_start=None):
         districtname 段数不足时用 townid（实测等于区县 id）兜底，避免静默丢点。
       · 返回 (points, ok)：ok=False 表示接口不可用/响应异常，调用方回退窗口查询。
         **本函数绝不抛异常** —— 实时监测靠它判新，任何异常都不能打断监测循环。
+      · 站点后端无会话粘性（同一 cookie 约一半请求落到不持有该会话的节点），
+        单次请求很容易拿回登录页，所以这里最多试 ARRIVAL_TRIES 次。
     """
-    try:
-        r = s.get(ARRIVAL_URL,
-                  params={"searchTime": str(ARRIVAL_SEARCH_TIME), "type": "1"},
-                  timeout=ARRIVAL_TIMEOUT)
-    except Exception as e:
-        log("  [到达] 请求失败: %s" % e)
-        return [], False
-    body = str(getattr(r, "text", "") or "").strip()
-    url = str(getattr(r, "url", "") or "")
-    if "login.do" in url or body[:1] not in ("[", "{"):
-        log("  [到达] 响应非 JSON（可能会话过期/站点异常）: %r" % body[:80])
-        return [], False
-    try:
-        data = json.loads(body)
-    except ValueError as e:
-        log("  [到达] JSON 解析失败: %s" % e)
-        return [], False
+    last_body = ""
+    for attempt in range(ARRIVAL_TRIES):
+        if attempt:
+            time.sleep(0.3)
+        try:
+            r = s.get(ARRIVAL_URL,
+                      params={"searchTime": str(ARRIVAL_SEARCH_TIME), "type": "1"},
+                      timeout=ARRIVAL_TIMEOUT)
+        except Exception as e:
+            log("  [到达] 请求失败: %s" % e)
+            continue
+        body = str(getattr(r, "text", "") or "").strip()
+        url = str(getattr(r, "url", "") or "")
+        if "login.do" in url or body[:1] not in ("[", "{"):
+            last_body = body
+            continue
+        try:
+            data = json.loads(body)
+        except ValueError as e:
+            log("  [到达] JSON 解析失败: %s" % e)
+            last_body = body
+            continue
+        return _filter_arrivals(data, region_names, county_ids, window_start, s)
+    log("  [到达] 响应非 JSON（会话过期或站点异常，已试 %d 次）: %r"
+        % (ARRIVAL_TRIES, last_body[:80]))
+    return [], False
+
+
+def _filter_arrivals(data, region_names, county_ids, window_start, s):
+    """把地图接口返回的原始列表过滤成本区县火点；返回 (points, ok)"""
     if isinstance(data, dict):                     # 兼容 {"rows":[…]}/{"data":[…]} 包装
         for key in ("rows", "list", "data", "result"):
             if isinstance(data.get(key), list):

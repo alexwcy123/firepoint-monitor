@@ -35,9 +35,57 @@ class SessionExpired(Exception):
     pass
 
 
+class PinnedSession(requests.Session):
+    """把登录拿到的 JSESSIONID 钉死，任何响应都不得改写它。
+
+    站点是**多后端 + nginx 轮询、无会话粘性**（实测同一 cookie 连打 30 次，
+    只有约 53% 落到持有该会话的节点）。命中「不持有该会话」的节点时，服务端
+    会回 302 到 login.do，**并 Set-Cookie 一个全新的 JSESSIONID**。requests
+    默认会把这个新值写进 cookie jar，于是原本有效的会话被永久覆盖 —— 这就是
+    「自动重登后会话仍无效」「反复重登、每次只活几十秒」的真正原因。
+
+    对策：登录后记住 (domain, path, value)，每次响应返回后把 jar 里的
+    JSESSIONID 恢复成钉住的值，使 302 无法污染会话。
+    """
+
+    def __init__(self, pinned=None):
+        super().__init__()
+        self._pinned = pinned          # (domain, path, value) 或 None
+
+    def pin(self, domain, path, value):
+        self._pinned = (domain or "", path or "/", value)
+
+    def _restore(self):
+        if not self._pinned:
+            return
+        dom, path, val = self._pinned
+        try:
+            cur = self.cookies.get("JSESSIONID", domain=dom, path=path)
+        except Exception:
+            cur = None
+        if cur == val:
+            return
+        # 清掉所有 JSESSIONID（含响应新塞进来的），再放回钉住的那个
+        for c in list(self.cookies):
+            if c.name == "JSESSIONID":
+                try:
+                    self.cookies.clear(c.domain, c.path, c.name)
+                except KeyError:
+                    pass
+        self.cookies.set("JSESSIONID", val, domain=dom, path=path or "/")
+
+    def send(self, request, **kwargs):
+        resp = super().send(request, **kwargs)
+        self._restore()
+        return resp
+
+
 def load_session() -> requests.Session:
-    """从 storage_state.json 构建 requests 会话（文件损坏时按无会话处理）"""
-    s = requests.Session()
+    """从 storage_state.json 构建 requests 会话（文件损坏时按无会话处理）
+
+    返回的会话会钉住文件里的 JSESSIONID，避免 302 把它覆盖掉（见 PinnedSession）。
+    """
+    s = PinnedSession()
     if os.path.exists(STATE_FILE):
         try:
             st = json.load(open(STATE_FILE, encoding="utf-8"))
@@ -46,6 +94,8 @@ def load_session() -> requests.Session:
             return s
         for c in st.get("cookies", []):
             s.cookies.set(c["name"], c["value"], domain=c.get("domain", ""), path=c.get("path", "/"))
+            if c.get("name") == "JSESSIONID":
+                s.pin(c.get("domain", ""), c.get("path", "/"), c["value"])
     return s
 
 
@@ -55,16 +105,12 @@ def session_valid(s: requests.Session) -> bool:
     注意：必须用真正受登录保护的端点（/general/index.do 未登录会 302 到
     login.do）；/mobile/selectSatellite.do 是公开接口，无登录也返回 JSON，
     用它校验会出现“假阳性”（会话已过期却显示有效）。
+
+    站点后端无会话粘性，单次请求约一半概率落到不持有该会话的节点（见
+    PROBE_TRIES 注释），所以这里走 probe() 的多试逻辑，避免把有效会话
+    误判成失效后触发无谓重登（重登又会让别的实例掉线）。
     """
-    try:
-        r = s.get(BASE + CFG["site"]["index_url"], timeout=20, allow_redirects=True)
-        if r.status_code != 200:
-            return False
-        if "login.do" in r.url:
-            return False
-        return True
-    except Exception:
-        return False
+    return probe(s) is True
 
 
 def auto_relogin_enabled() -> bool:
@@ -83,14 +129,15 @@ def manual_fallback_enabled() -> bool:
         return False
 
 
-def probe(s=None, timeout=15):
-    """探测会话状态：True=有效 / False=已过期 / None=网络异常（无法判断）
+# 站点是**多后端 + nginx 轮询、无会话粘性**：同一个 JSESSIONID 连打 30 次，
+# 只有约 53% 的请求落到「保存了该会话」的那台后端（实测 200=16 / 302=14）。
+# 因此单次探测的假阴性率约 47%，必须多试几次，任一次 200 即判定有效。
+PROBE_TRIES = 4
+PROBE_GAP = 0.25
 
-    必须用真正受保护的端点（/general/index.do）。注意站点里
-    selectExtentsByTableNameAndId.do、mobile/selectSatellite.do 等是**公开接口**，
-    不带 cookie 也返回 200 JSON，用它们做保活会出现"会话已过期却显示有效"的假象。
-    """
-    s = s if s is not None else load_session()
+
+def _probe_once(s, timeout):
+    """单次探测：True=有效 / False=明确失效 / None=网络异常"""
     try:
         r = s.get(BASE + CFG["site"]["index_url"], timeout=timeout, allow_redirects=True)
     except Exception:
@@ -100,6 +147,29 @@ def probe(s=None, timeout=15):
     if r.status_code != 200:
         return False
     return "login.do" not in r.url
+
+
+def probe(s=None, timeout=15):
+    """探测会话状态：True=有效 / False=已过期 / None=网络异常（无法判断）
+
+    必须用真正受保护的端点（/general/index.do）。注意站点里
+    selectExtentsByTableNameAndId.do、mobile/selectSatellite.do 等是**公开接口**，
+    不带 cookie 也返回 200 JSON，用它们做保活会出现"会话已过期却显示有效"的假象。
+
+    因为后端无会话粘性（见 PROBE_TRIES 注释），这里最多试 PROBE_TRIES 次：
+    任一次命中持有会话的后端就返回 True；全部落空才判失效。
+    """
+    s = s if s is not None else load_session()
+    saw_definitive = False
+    for i in range(PROBE_TRIES):
+        v = _probe_once(s, timeout)
+        if v is True:
+            return True
+        if v is False:
+            saw_definitive = True
+        if i + 1 < PROBE_TRIES:
+            time.sleep(PROBE_GAP)
+    return False if saw_definitive else None
 
 
 def ensure_session(captcha_provider=None) -> requests.Session:

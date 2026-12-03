@@ -1,0 +1,7 @@
+python-docx>=1.1.0
+requests>=2.31
+shapely>=2.0
+xlrd>=2.0
+pillow>=10.0
+websocket-client>=1.6
+openpyxl>=3.1

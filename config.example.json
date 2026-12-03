@@ -1,0 +1,87 @@
+{
+  "site": {
+    "base": "http://geoplanet.com.cn",
+    "index_url": "/general/index.do",
+    "login_url": "/general/login.do",
+    "firepoint_page": "/firepoint/firePoint/index.do"
+  },
+  "account": {
+    "username": "",
+    "password": ""
+  },
+  "query": {
+    "all_satellites": "1,2,3,4,11,12,13,14,17,18,22,23,24",
+    "all_verify_status": "0,1,2,3,4",
+    "shot_zoom": 13.5,
+    "shot_wait_ms": 3500,
+    "shot_backend": "auto",
+    "pw_channel": "msedge"
+  },
+  "regions": [
+    {
+      "name": "谯城区",
+      "county_id": 991,
+      "lon": 115.78,
+      "lat": 33.87,
+      "issue1_date": "2026-09-28",
+      "issue_anchor": { "date": "2026-10-16", "issue": 19 },
+      "template": "templates/谯城区_1016_第19期_WCY.docx"
+    },
+    {
+      "name": "利辛县",
+      "county_id": 994,
+      "lon": 116.21,
+      "lat": 33.13,
+      "issue1_date": "2026-09-22",
+      "issue_anchor": { "date": "2026-10-14", "issue": 23 },
+      "template": "templates/利辛县_1016_第25期_WCY.docx"
+    },
+    {
+      "name": "蒙城县",
+      "county_id": 993,
+      "lon": 116.55,
+      "lat": 32.93,
+      "issue1_date": "2026-09-16",
+      "issue_anchor": { "date": "2026-10-16", "issue": 31 },
+      "template": "templates/蒙城县_1016_第31期_WCY.docx"
+    }
+  ],
+  "satellite_groups": {
+    "terra_aqua": ["TERRA", "AQUA"],
+    "noaa": ["NOAA", "NPP", "METOP"],
+    "fy_virr": ["FY-3"],
+    "himawari": ["HIMAWARI"]
+  },
+  "weather": {
+    "provider": "open-meteo",
+    "timezone": "Asia/Shanghai"
+  },
+  "app": {
+    "start_minimized": true,
+    "auto_open_browser": false
+  },
+  "monitor": {
+    "enabled": false,
+    "interval_min": 5,
+    "keepalive_min": 2,
+    "time_range": "3小时内",
+    "arrival_check": true,
+    "notify_new_only": true,
+    "auto_relogin": true,
+    "manual_fallback": false,
+    "notify_push": false,
+    "push_channel": "pushplus",
+    "pushplus_token": "",
+    "serverchan_key": "",
+    "push_image_upload": false,
+    "push_image_hosts": ["picui", "kappa", "uguu"],
+    "stale_alert_min": 30,
+    "report_schedule": {
+      "enabled": false,
+      "times": ["08:00", "17:30"],
+      "push": false
+    }
+  },
+  "output_dir": "./报告输出",
+  "master_template": "templates/谯城区_1016_第19期_WCY.docx"
+}

@@ -1,0 +1,74 @@
+name: 火点监测（实时+保活）
+
+# 只跑「自动登录 → 保活 → 实时检测 → 判新 → 推送」。
+# 截图和 Word 日报依赖 Windows 桌面环境，不在这里跑。
+#
+# 覆盖方式：每 6 小时起一个 job，job 内部每 5 分钟一轮，跑到 5.5 小时自行退出，
+# 由下一个定时接上。GitHub 单个 job 上限 6 小时，留 30 分钟余量。
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: fire-monitor
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt numpy pillow
+
+      # 只缓存「已推送 ID」，不缓存 storage_state.json：
+      # 公开仓库的 cache 对所有可读仓库者可见，会话 cookie 放进去等于泄漏登录态。
+      # 每个 job 重新自动登录一次即可（一天 4 次，成本可忽略）。
+      - name: 恢复已推送状态
+        uses: actions/cache/restore@v4
+        with:
+          path: state/ci_pushed.json
+          key: fp-pushed-${{ github.run_id }}
+          restore-keys: |
+            fp-pushed-
+
+      - name: 站点连通性预检
+        run: |
+          python - <<'PY'
+          import sys, requests
+          url = 'http://geoplanet.com.cn/general/login.do'
+          try:
+              r = requests.get(url, timeout=30)
+          except Exception as e:
+              print('预检失败：', e); sys.exit(1)
+          print('status', r.status_code, 'bytes', len(r.content))
+          if r.status_code != 200 or len(r.content) < 500:
+              print('站点不可达或返回异常，终止本 job'); sys.exit(1)
+          PY
+
+      - name: 实时监测（5 分钟一轮，跑 5.5 小时）
+        env:
+          FP_USERNAME: ${{ secrets.FP_USERNAME }}
+          FP_PASSWORD: ${{ secrets.FP_PASSWORD }}
+          FP_PUSHPLUS_TOKEN: ${{ secrets.FP_PUSHPLUS_TOKEN }}
+          FP_SERVERCHAN_KEY: ${{ secrets.FP_SERVERCHAN_KEY }}
+        run: |
+          python ci_run.py --push --loop --interval 300 --max-minutes 330
+
+      - name: 保存已推送状态
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state/ci_pushed.json
+          key: fp-pushed-${{ github.run_id }}

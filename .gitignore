@@ -1,0 +1,27 @@
+# 真实配置（含账号密码与推送 token）——绝不入库
+config.json
+
+# 运行状态与会话凭据
+state/
+*.log
+
+# 打包与构建产物
+dist/
+build/
+_scratch/
+*.exe
+*.spec.bak*
+
+# 历史备份
+*.bak
+*.bak_*
+*.bak_*
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# 报告输出
+报告输出/

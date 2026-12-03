@@ -53,6 +53,12 @@ def _load_config_with_env():
         val = os.environ.get(env)
         if val:
             cfg.setdefault(sect, {})[key] = val
+    # Linux（GitHub Actions）没有系统 Edge：截图必须用 Playwright 自带 chromium，
+    # 不能沿用 Windows 的 channel=msedge，否则启动浏览器直接报错。
+    if os.name != "nt":
+        q = cfg.setdefault("query", {})
+        q["pw_channel"] = ""
+        q["shot_backend"] = "playwright"
     return cfg
 
 
@@ -190,27 +196,46 @@ def fire_text(pt, region):
     )
 
 
-def push_new(new, cfg, limit):
-    """按区县分组推送；返回成功推送的 id 列表。无图床（CI 无截图链路）只发文字。"""
+def push_new(new, cfg, limit, regions=None):
+    """按区县分组推送（带截图外链）；返回成功推送的 id 列表。
+
+    CI 里截图走 Playwright 自带 chromium（见 _load_config_with_env 的 Linux 分支），
+    截不到就退化为纯文字推送——绝不因为截图失败而漏掉火点告警。
+    """
     if not new:
         return []
     by_region = {}
     for p in new[:limit]:
         by_region.setdefault(p.get("county") or "未知", []).append(p)
     mon = cfg.get("monitor") or {}
+    region_by_name = {r.get("name"): r for r in (regions or []) if r.get("name")}
+    shot_dir = os.path.join(app_dir(), "state", "shots_ci")
     ok_ids = []
     for region, pts in by_region.items():
         title = "【火点监测】%s 新增 %d 个火点" % (region, len(pts))
         text = "\n\n".join(fire_text(p, region) for p in pts)
-        good, msg, ch = push_notify.push(title, text, mcfg=mon)
-        log("  推送[%s %d条] -> %s %s %s" % (region, len(pts), good, msg, ch))
+        shot = None
+        reg = region_by_name.get(region)
+        if reg:
+            try:
+                import shots as shots_mod
+                os.makedirs(shot_dir, exist_ok=True)
+                today = (pts[0].get("observetime") or ts())[:10]
+                shots = shots_mod.take_shots(reg, today, pts, shot_dir)
+                shot = next((x for x in (shots or []) if x), None)
+                log("  截图[%s] -> %s" % (region, shot or "无"))
+            except Exception as e:
+                log("  截图[%s] 失败，本条改发纯文字: %s" % (region, e))
+        good, msg, ch = push_notify.push(title, text, shot, mon)
+        log("  推送[%s %d条 图=%s] -> %s %s %s"
+            % (region, len(pts), bool(shot), good, msg, ch))
         if good:
             ok_ids.extend(p["id"] for p in pts)
     return ok_ids
 
 
 # ---------------- 单轮检测 ----------------
-def one_cycle(s, cfg, names, ids, do_push, pushed, limit):
+def one_cycle(s, cfg, names, ids, do_push, pushed, limit, regions=None, force=False):
     """执行一轮：保活 → 拉取 → 判新 → 推送。返回 (session, 新增数, 本轮状态)"""
     s, ka = keepalive(s)
     if ka is False:
@@ -229,12 +254,24 @@ def one_cycle(s, cfg, names, ids, do_push, pushed, limit):
     for p in new[:limit]:
         log("  新增 %s %s %s %s" % (p["id"], p.get("county"), p.get("town"), p.get("observetime")))
 
+    if force:
+        # 验证用：不看判新状态，直接拿最新一条真实火点走完整「截图 + 推送」链路
+        if not points:
+            log("接口无火点，无法做推送验证")
+            return s, 0, "ok"
+        sample = sorted(points, key=lambda p: p.get("observetime") or "")[-1:]
+        log("强制推送验证：取最新火点 %s %s %s"
+            % (sample[0]["id"], sample[0].get("county"), sample[0].get("observetime")))
+        ok_ids = push_new(sample, cfg, limit, regions)
+        log("验证推送结果：%s" % ("成功" if ok_ids else "失败"))
+        return s, len(new), "ok"
+
     if not (do_push and new):
         if not new:
             log("无新增，不推送")
         return s, len(new), "ok"
 
-    ok_ids = push_new(new, cfg, limit)
+    ok_ids = push_new(new, cfg, limit, regions)
     if ok_ids:
         pushed |= set(ok_ids)
         save_pushed(pushed)
@@ -253,6 +290,8 @@ def main():
     ap.add_argument("--interval", type=int, default=300, help="循环间隔秒数，默认 300")
     ap.add_argument("--max-minutes", type=int, default=330,
                     help="本进程最长运行分钟数，默认 330（GitHub 单 job 上限 6 小时）")
+    ap.add_argument("--force-push", action="store_true",
+                    help="验证用：无视判新，取最新一条真实火点跑一次「截图+推送」")
     args = ap.parse_args()
     do_push = args.push and not args.dry
 
@@ -266,9 +305,16 @@ def main():
     log("启动：区县=%s 推送=%s 模式=%s"
         % (",".join(names), do_push, "常驻" if args.loop else "单次"))
 
+    if args.force_push:
+        s = None
+        s, n_new, st = one_cycle(s, cfg, names, ids, do_push, pushed,
+                                 args.limit, regions, force=True)
+        log("完成（验证模式）：状态=%s 新增=%d" % (st, n_new))
+        return 0 if st == "ok" else 2
+
     if not args.loop:
         s = None
-        s, n_new, st = one_cycle(s, cfg, names, ids, do_push, pushed, args.limit)
+        s, n_new, st = one_cycle(s, cfg, names, ids, do_push, pushed, args.limit, regions)
         log("完成：状态=%s 新增=%d 累计记录=%d" % (st, n_new, len(pushed)))
         return 0 if st == "ok" else 2
 
@@ -284,7 +330,8 @@ def main():
         cycle += 1
         log("===== 第 %d 轮 %s =====" % (cycle, ts()))
         try:
-            s, n_new, st = one_cycle(s, cfg, names, ids, do_push, pushed, args.limit)
+            s, n_new, st = one_cycle(s, cfg, names, ids, do_push, pushed,
+                                     args.limit, regions)
             stat[st] = stat.get(st, 0) + 1
             stat["new"] += n_new
             fails = 0 if st == "ok" else fails + 1
